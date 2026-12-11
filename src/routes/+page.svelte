@@ -1,237 +1,248 @@
-<script>
-	const { data } = $props();
+<script lang="ts">
+	import { onMount } from 'svelte';
+	import { invalidateAll } from '$app/navigation';
+	import {
+		countries,
+		formatPrice,
+		hourlyPrice,
+		monthlyPrice,
+		type PriceOptions
+	} from '$lib/pricing';
+	import type { Currency, Server } from '$lib/types';
 
-	let searchQuery = $state('');
-	let priceRange = $state([0, 1000]);
-	let ramRange = $state([0, 512]);
-	let coreRange = $state([0, 64]);
-	let datacenterFilter = $state('all');
-	let sortBy = $state('price');
-	let sortOrder = $state('asc');
-	let selectedCountry = $state('none'); // Default to no VAT
+	let { data } = $props();
 
-	// Generate datacenter options from available servers
-	const datacenterOptions = $derived.by(() => {
-		const datacenters = new Set(data.servers.map((server) => server.datacenter));
-		return [
-			{ value: 'all', label: 'All Datacenters' },
-			...Array.from(datacenters)
-				.sort()
-				.map((dc) => ({
-					value: dc,
-					label: dc
-				}))
-		];
-	});
-
-	const sortOptions = [
-		{ value: 'price', label: 'Price' },
-		{ value: 'ram', label: 'RAM Size' },
-		{ value: 'cpumark', label: 'CPU Performance' },
-		{ value: 'thread', label: 'Single Thread Perf' },
-		{ value: 'price_per_cpumark', label: 'Price/Multi-Thread' },
-		{ value: 'price_per_thread', label: 'Price/Single-Thread' },
-		{ value: 'price_per_ram_gb', label: 'Price/RAM GB' },
-		{ value: 'price_per_storage_gb', label: 'Price/Storage GB' },
-		{ value: 'cores', label: 'CPU Cores' },
-		{ value: 'datacenter', label: 'Datacenter' }
-	];
-
-	// VAT/Tax rates by country (as of 2024)
-	const vatRates = {
-		DE: 19, // Germany
-		FR: 20, // France
-		IT: 22, // Italy
-		ES: 21, // Spain
-		NL: 21, // Netherlands
-		AT: 20, // Austria
-		BE: 21, // Belgium
-		PL: 23, // Poland
-		CZ: 21, // Czech Republic
-		DK: 25, // Denmark
-		FI: 24, // Finland
-		SE: 25, // Sweden
-		NO: 25, // Norway
-		CH: 7.7, // Switzerland
-		US: 8.5, // United States (average)
-		GB: 20, // United Kingdom
-		CA: 13, // Canada (average HST)
-		IE: 23, // Ireland
-		PT: 23, // Portugal
-		LU: 17 // Luxembourg
+	const locationNames: Record<string, string> = {
+		FSN1: 'Falkenstein',
+		NBG1: 'Nuremberg',
+		HEL1: 'Helsinki'
 	};
 
-	const countryOptions = [
-		{ code: 'none', label: 'No VAT (Excl. Tax)', flag: '💰' },
-		{ code: 'DE', label: 'Germany', flag: '🇩🇪' },
-		{ code: 'FR', label: 'France', flag: '🇫🇷' },
-		{ code: 'IT', label: 'Italy', flag: '🇮🇹' },
-		{ code: 'ES', label: 'Spain', flag: '🇪🇸' },
-		{ code: 'NL', label: 'Netherlands', flag: '🇳🇱' },
-		{ code: 'AT', label: 'Austria', flag: '🇦🇹' },
-		{ code: 'BE', label: 'Belgium', flag: '🇧🇪' },
-		{ code: 'PL', label: 'Poland', flag: '🇵🇱' },
-		{ code: 'CZ', label: 'Czech Republic', flag: '🇨🇿' },
-		{ code: 'DK', label: 'Denmark', flag: '🇩🇰' },
-		{ code: 'FI', label: 'Finland', flag: '🇫🇮' },
-		{ code: 'SE', label: 'Sweden', flag: '🇸🇪' },
-		{ code: 'NO', label: 'Norway', flag: '🇳🇴' },
-		{ code: 'CH', label: 'Switzerland', flag: '🇨🇭' },
-		{ code: 'US', label: 'United States', flag: '🇺🇸' },
-		{ code: 'GB', label: 'United Kingdom', flag: '🇬🇧' },
-		{ code: 'CA', label: 'Canada', flag: '🇨🇦' },
-		{ code: 'IE', label: 'Ireland', flag: '🇮🇪' },
-		{ code: 'PT', label: 'Portugal', flag: '🇵🇹' },
-		{ code: 'LU', label: 'Luxembourg', flag: '🇱🇺' }
+	// Pricing preferences, remembered across visits.
+	const PREFERENCES_KEY = 'preferences';
+	let currency = $state<Currency>('EUR');
+	let country = $state('none');
+	let ipv4 = $state(true);
+	let preferencesLoaded = $state(false);
+
+	const vat = $derived(countries.find((c) => c.code === country)?.vat ?? 0);
+	const priceOptions: PriceOptions = $derived({ currency, vat, ipv4 });
+	const price = (server: Server) => monthlyPrice(server, priceOptions);
+
+	type Bound = number | null;
+	type DriveType = 'any' | 'nvme' | 'sata' | 'hdd';
+	const defaultFilters = () => ({
+		priceMin: null as Bound,
+		priceMax: null as Bound,
+		ramMin: null as Bound,
+		ramMax: null as Bound,
+		coresMin: null as Bound,
+		coresMax: null as Bound,
+		storageMinTb: null as Bound,
+		drive: 'any' as DriveType,
+		location: 'all',
+		ecc: false,
+		gpu: false
+	});
+	type RangeKey = 'priceMin' | 'priceMax' | 'ramMin' | 'ramMax' | 'coresMin' | 'coresMax';
+
+	let search = $state('');
+	let filters = $state(defaultFilters());
+	let sortBy = $state('price');
+	let sortOrder = $state<'asc' | 'desc'>('asc');
+	let filterDialog: HTMLDialogElement;
+
+	const activeFilterCount = $derived.by(() => {
+		const defaults = defaultFilters();
+		return (Object.keys(defaults) as (keyof typeof defaults)[]).filter(
+			(key) => filters[key] !== defaults[key]
+		).length;
+	});
+
+	interface SortOption {
+		value: string;
+		label: string;
+		/** The direction that puts the best servers first. */
+		order: 'asc' | 'desc';
+		/** Servers without a value (no benchmark, fixed price) always sort last. */
+		metric: (server: Server) => number | string | null;
+		/** Shown on cards for derived metrics. */
+		format?: (value: number) => string;
+	}
+
+	const perUnit = (unit: string) => (value: number) => `${formatPrice(value, currency)} / ${unit}`;
+
+	const sortOptions: SortOption[] = [
+		{ value: 'price', label: 'Price', order: 'asc', metric: price },
+		{
+			value: 'price_per_cpumark',
+			label: 'Price / CPU Mark',
+			order: 'asc',
+			metric: (s) => s.benchmark && (price(s) / s.benchmark.cpuMark) * 1000,
+			format: perUnit('1k CPU Mark')
+		},
+		{
+			value: 'price_per_thread',
+			label: 'Price / single-thread score',
+			order: 'asc',
+			metric: (s) =>
+				s.benchmark?.singleThread ? (price(s) / s.benchmark.singleThread) * 1000 : null,
+			format: perUnit('1k single-thread')
+		},
+		{
+			value: 'price_per_ram_gb',
+			label: 'Price / GB RAM',
+			order: 'asc',
+			metric: (s) => price(s) / s.ramGb,
+			format: perUnit('GB RAM')
+		},
+		{
+			value: 'price_per_storage_tb',
+			label: 'Price / TB storage',
+			order: 'asc',
+			metric: (s) => (s.storageGb ? price(s) / (s.storageGb / 1000) : null),
+			format: perUnit('TB storage')
+		},
+		{
+			value: 'cpumark',
+			label: 'CPU Mark',
+			order: 'desc',
+			metric: (s) => s.benchmark?.cpuMark ?? null
+		},
+		{
+			value: 'thread',
+			label: 'Single-thread score',
+			order: 'desc',
+			metric: (s) => s.benchmark?.singleThread ?? null
+		},
+		{
+			value: 'cores',
+			label: 'CPU cores',
+			order: 'desc',
+			metric: (s) => s.benchmark?.cores ?? null
+		},
+		{ value: 'ram', label: 'RAM', order: 'desc', metric: (s) => s.ramGb },
+		{ value: 'storage', label: 'Storage', order: 'desc', metric: (s) => s.storageGb },
+		{
+			value: 'next_reduce',
+			label: 'Next price drop',
+			order: 'asc',
+			metric: (s) => (s.fixedPrice ? null : s.nextReduceAt)
+		},
+		{ value: 'datacenter', label: 'Datacenter', order: 'asc', metric: (s) => s.datacenter }
 	];
+	const activeSort = $derived(sortOptions.find((o) => o.value === sortBy) ?? sortOptions[0]);
 
-	// Calculate price with VAT
-	function calculateVATPrice(basePrice, countryCode) {
-		if (countryCode === 'none') return basePrice;
-
-		const vatRate = vatRates[countryCode] || 0;
-		return basePrice * (1 + vatRate / 100);
-	}
-
-	// Get VAT rate for display
-	function getVATRate(countryCode) {
-		if (countryCode === 'none') return 0;
-		return vatRates[countryCode] || 0;
-	}
-
-	// Convert MHz to GHz for better readability
-	function formatFrequency(mhz) {
-		const frequency = parseInt(mhz);
-		if (frequency >= 1000) {
-			return `${(frequency / 1000).toFixed(2)} GHz`;
+	const locationOptions = $derived.by(() => {
+		const datacenters = new Map<string, Set<string>>();
+		for (const { location, datacenter } of data.servers) {
+			datacenters.set(location, (datacenters.get(location) ?? new Set()).add(datacenter));
 		}
-		return `${frequency} MHz`;
-	}
+		return [...datacenters]
+			.sort(([a], [b]) => a.localeCompare(b))
+			.map(([location, names]) => ({
+				location,
+				label: locationNames[location] ?? location,
+				datacenters: [...names].sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
+			}));
+	});
 
-	// Memoize search query for performance
-	const searchLower = $derived(searchQuery.toLowerCase());
+	const searchIndex = $derived(
+		new Map(
+			data.servers.map((s) => [
+				s.id,
+				[
+					s.id,
+					s.cpu,
+					s.benchmark?.name,
+					s.datacenter,
+					locationNames[s.location],
+					...s.details,
+					...s.specials
+				]
+					.filter(Boolean)
+					.join(' ')
+					.toLowerCase()
+			])
+		)
+	);
 
-	const filteredAndSortedServers = $derived.by(() => {
-		let filtered = data.servers.filter((server) => {
-			// Search filter - early return for better performance
-			if (searchQuery !== '') {
-				const matchesSearch =
-					server.name.toLowerCase().includes(searchLower) ||
-					server.cpu.toLowerCase().includes(searchLower) ||
-					server.datacenter.toLowerCase().includes(searchLower);
-				if (!matchesSearch) return false;
-			}
+	const inRange = (value: number, min: Bound, max: Bound) =>
+		(min === null || value >= min) && (max === null || value <= max);
 
-			// Price filter - most selective first for early returns
-			if (server.price < priceRange[0] || server.price > priceRange[1]) return false;
-
-			// RAM filter
-			if (server.ram_size < ramRange[0] || server.ram_size > ramRange[1]) return false;
-
-			// Core filter
-			if (server.cpuInfo) {
-				const cores = parseInt(server.cpuInfo.cores) || 0;
-				if (cores < coreRange[0] || cores > coreRange[1]) return false;
-			} else if (coreRange[0] > 0) {
-				// If no CPU info and minimum cores required, filter out
-				return false;
-			}
-
-			// Datacenter filter
-			if (datacenterFilter !== 'all' && server.datacenter !== datacenterFilter) return false;
-
-			return true;
-		});
-
-		// Sort
-		filtered.sort((a, b) => {
-			let aValue, bValue;
-
-			switch (sortBy) {
-				case 'price':
-					aValue = calculateVATPrice(a.price, selectedCountry);
-					bValue = calculateVATPrice(b.price, selectedCountry);
-					break;
-				case 'ram':
-					aValue = a.ram_size;
-					bValue = b.ram_size;
-					break;
-				case 'cpumark':
-					aValue = a.cpuInfo ? parseInt(a.cpuInfo.cpumark.replace(',', '')) || 0 : 0;
-					bValue = b.cpuInfo ? parseInt(b.cpuInfo.cpumark.replace(',', '')) || 0 : 0;
-					break;
-				case 'thread':
-					aValue = a.cpuInfo ? parseInt(a.cpuInfo.thread.replace(',', '')) || 0 : 0;
-					bValue = b.cpuInfo ? parseInt(b.cpuInfo.thread.replace(',', '')) || 0 : 0;
-					break;
-				case 'price_per_cpumark':
-					// Lower price per performance is better, so we want ascending to show best value first
-					const aPriceForCpumark = calculateVATPrice(a.price, selectedCountry);
-					const bPriceForCpumark = calculateVATPrice(b.price, selectedCountry);
-					aValue =
-						a.cpuInfo && parseInt(a.cpuInfo.cpumark.replace(',', '')) > 0
-							? aPriceForCpumark / parseInt(a.cpuInfo.cpumark.replace(',', ''))
-							: Infinity;
-					bValue =
-						b.cpuInfo && parseInt(b.cpuInfo.cpumark.replace(',', '')) > 0
-							? bPriceForCpumark / parseInt(b.cpuInfo.cpumark.replace(',', ''))
-							: Infinity;
-					break;
-				case 'price_per_thread':
-					// Lower price per performance is better, so we want ascending to show best value first
-					const aPriceForThread = calculateVATPrice(a.price, selectedCountry);
-					const bPriceForThread = calculateVATPrice(b.price, selectedCountry);
-					aValue =
-						a.cpuInfo && parseInt(a.cpuInfo.thread.replace(',', '')) > 0
-							? aPriceForThread / parseInt(a.cpuInfo.thread.replace(',', ''))
-							: Infinity;
-					bValue =
-						b.cpuInfo && parseInt(b.cpuInfo.thread.replace(',', '')) > 0
-							? bPriceForThread / parseInt(b.cpuInfo.thread.replace(',', ''))
-							: Infinity;
-					break;
-				case 'price_per_ram_gb':
-					// Lower price per GB is better
-					const aPriceForRam = calculateVATPrice(a.price, selectedCountry);
-					const bPriceForRam = calculateVATPrice(b.price, selectedCountry);
-					aValue = a.ram_size > 0 ? aPriceForRam / a.ram_size : Infinity;
-					bValue = b.ram_size > 0 ? bPriceForRam / b.ram_size : Infinity;
-					break;
-				case 'price_per_storage_gb':
-					// Lower price per GB is better
-					const aPriceForStorage = calculateVATPrice(a.price, selectedCountry);
-					const bPriceForStorage = calculateVATPrice(b.price, selectedCountry);
-					aValue = a.hdd_size > 0 ? aPriceForStorage / a.hdd_size : Infinity;
-					bValue = b.hdd_size > 0 ? bPriceForStorage / b.hdd_size : Infinity;
-					break;
-				case 'cores':
-					aValue = a.cpuInfo ? parseInt(a.cpuInfo.cores) : 0;
-					bValue = b.cpuInfo ? parseInt(b.cpuInfo.cores) : 0;
-					break;
-				case 'datacenter':
-					aValue = a.datacenter;
-					bValue = b.datacenter;
-					return sortOrder === 'asc' ? aValue.localeCompare(bValue) : bValue.localeCompare(aValue);
-				default:
-					aValue = a.price;
-					bValue = b.price;
-			}
-
-			return sortOrder === 'asc' ? aValue - bValue : bValue - aValue;
-		});
-
-		return filtered;
+	const results = $derived.by(() => {
+		const terms = search.toLowerCase().split(/\s+/).filter(Boolean);
+		const direction = sortOrder === 'asc' ? 1 : -1;
+		const f = filters;
+		return data.servers
+			.filter((s) => {
+				const text = searchIndex.get(s.id) ?? '';
+				if (!terms.every((term) => text.includes(term))) return false;
+				if (!inRange(price(s), f.priceMin, f.priceMax)) return false;
+				if (!inRange(s.ramGb, f.ramMin, f.ramMax)) return false;
+				if ((f.coresMin !== null || f.coresMax !== null) && !s.benchmark) return false;
+				if (s.benchmark && !inRange(s.benchmark.cores, f.coresMin, f.coresMax)) return false;
+				if (f.storageMinTb !== null && s.storageGb < f.storageMinTb * 1000) return false;
+				if (f.drive !== 'any' && s.drives[f.drive] === 0) return false;
+				if (f.location !== 'all' && f.location !== s.location && f.location !== s.datacenter)
+					return false;
+				if (f.ecc && !s.ecc) return false;
+				if (f.gpu && !s.gpu) return false;
+				return true;
+			})
+			.map((server) => ({ server, monthly: price(server), metric: activeSort.metric(server) }))
+			.sort((a, b) => {
+				if (a.metric === null || b.metric === null) {
+					if (a.metric !== b.metric) return a.metric === null ? 1 : -1;
+				} else {
+					const diff =
+						typeof a.metric === 'number' && typeof b.metric === 'number'
+							? a.metric - b.metric
+							: String(a.metric).localeCompare(String(b.metric), 'en', { numeric: true });
+					if (diff) return diff * direction;
+				}
+				return a.monthly - b.monthly;
+			});
 	});
 
 	function resetFilters() {
-		searchQuery = '';
-		priceRange = [0, 1000];
-		ramRange = [0, 512];
-		coreRange = [0, 64];
-		datacenterFilter = 'all';
-		sortBy = 'price';
-		sortOrder = 'asc';
-		selectedCountry = 'none';
+		search = '';
+		filters = defaultFilters();
+	}
+
+	// Countdowns and "updated" use a clock that ticks while the page is open.
+	let now = $state(Date.now());
+	let refreshing = $state(false);
+
+	async function refresh() {
+		refreshing = true;
+		await invalidateAll();
+		refreshing = false;
+	}
+
+	onMount(() => {
+		const saved = JSON.parse(localStorage.getItem(PREFERENCES_KEY) ?? '{}');
+		if (saved.currency === 'EUR' || saved.currency === 'USD') currency = saved.currency;
+		if (countries.some((c) => c.code === saved.country)) country = saved.country;
+		if (typeof saved.ipv4 === 'boolean') ipv4 = saved.ipv4;
+		preferencesLoaded = true;
+
+		now = Date.now();
+		const timer = setInterval(() => (now = Date.now()), 15_000);
+		return () => clearInterval(timer);
+	});
+
+	$effect(() => {
+		const preferences = JSON.stringify({ currency, country, ipv4 });
+		if (preferencesLoaded) localStorage.setItem(PREFERENCES_KEY, preferences);
+	});
+
+	function formatDuration(ms: number): string {
+		const minutes = Math.max(0, Math.floor(ms / 60_000));
+		const days = Math.floor(minutes / 1440);
+		const hours = Math.floor((minutes % 1440) / 60);
+		if (days) return `${days}d ${hours}h`;
+		return hours ? `${hours}h ${minutes % 60}m` : `${minutes}m`;
 	}
 </script>
 
@@ -257,7 +268,7 @@
 		content="Browse Hetzner's server auction for discounted dedicated servers. Compare CPU performance, RAM, storage, and pricing with advanced filtering and sorting options."
 	/>
 
-	<meta name="twitter:card" content="summary_large_image" />
+	<meta name="twitter:card" content="summary" />
 	<meta
 		name="twitter:title"
 		content="Hetzner Server Auction - Find the Best Dedicated Server Deals"
@@ -268,47 +279,77 @@
 	/>
 </svelte:head>
 
-<div class="min-h-screen bg-base-200 p-6">
-	<div class="mx-auto max-w-7xl">
-		<div class="flex items-center justify-between mb-8">
-			<h1 class="text-3xl font-bold">Hetzner Server Auction</h1>
+{#snippet spec(label: string, value: string | number)}
+	<div class="flex justify-between gap-2">
+		<dt class="opacity-60">{label}</dt>
+		<dd class="text-right font-medium">{value}</dd>
+	</div>
+{/snippet}
 
-			<!-- VAT Selector -->
-			<div class="flex items-center gap-2">
-				<span class="text-sm opacity-70">Tax:</span>
-				<select bind:value={selectedCountry} class="select select-bordered select-sm">
-					{#each countryOptions as country}
-						<option value={country.code}>{country.flag} {country.label}</option>
-					{/each}
-				</select>
-				{#if selectedCountry !== 'none'}
-					<span class="badge badge-outline text-xs">({getVATRate(selectedCountry)}%)</span>
-				{/if}
-			</div>
+{#snippet rangeFilter(legend: string, min: RangeKey, max: RangeKey)}
+	<fieldset class="fieldset">
+		<legend class="fieldset-legend">{legend}</legend>
+		<div class="flex items-center gap-2">
+			<label class="input">
+				<span class="label">Min</span>
+				<input type="number" min="0" bind:value={filters[min]} placeholder="Any" />
+			</label>
+			<label class="input">
+				<span class="label">Max</span>
+				<input type="number" min="0" bind:value={filters[max]} placeholder="Any" />
+			</label>
 		</div>
+	</fieldset>
+{/snippet}
 
-		<!-- Search and Filter Controls -->
-		<div class="card bg-base-100 shadow-xl mb-8">
-			<div class="card-body">
-				<!-- Search Bar -->
-				<div class="form-control mb-4">
-					<div class="input-group">
-						<input
-							type="text"
-							bind:value={searchQuery}
-							placeholder="Search servers, CPUs, or datacenters..."
-							class="input input-bordered w-full"
+<div class="min-h-screen bg-base-200 p-4 sm:p-6">
+	<div class="mx-auto max-w-7xl">
+		<header class="mb-6 flex flex-wrap items-end justify-between gap-4">
+			<div>
+				<h1 class="text-3xl font-bold">Hetzner Server Auction</h1>
+				<p class="opacity-70">
+					Live offers from Hetzner's
+					<a class="link" href="https://www.hetzner.com/sb/" target="_blank" rel="noopener">
+						Server Auction</a
+					>, with PassMark CPU benchmarks.
+				</p>
+			</div>
+			<div class="flex items-center gap-2 text-sm">
+				<span class="opacity-60">
+					Updated {now - data.fetchedAt < 60_000
+						? 'just now'
+						: `${formatDuration(now - data.fetchedAt)} ago`}
+				</span>
+				<button class="btn btn-ghost btn-sm" onclick={refresh} disabled={refreshing}>
+					{#if refreshing}
+						<span class="loading loading-spinner loading-xs"></span>
+					{/if}
+					Refresh
+				</button>
+			</div>
+		</header>
+
+		<div class="card mb-6 bg-base-100 shadow-xl">
+			<div class="card-body gap-4">
+				<label class="input w-full">
+					<svg class="h-4 w-4 opacity-50" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+						<path
+							stroke-linecap="round"
+							stroke-linejoin="round"
+							stroke-width="2"
+							d="M21 21l-4.35-4.35M17 11a6 6 0 11-12 0 6 6 0 0112 0z"
 						/>
-					</div>
-				</div>
+					</svg>
+					<input
+						type="search"
+						bind:value={search}
+						placeholder="Search CPU, GPU, DDR5, NVMe, datacenter, server ID..."
+					/>
+				</label>
 
-				<!-- Filter Toggle and Sort -->
 				<div class="flex flex-wrap items-center justify-between gap-4">
-					<div class="flex items-center gap-4">
-						<button
-							onclick={() => document.getElementById('filter_modal').showModal()}
-							class="btn btn-secondary btn-sm gap-2"
-						>
+					<div class="flex flex-wrap items-center gap-3">
+						<button onclick={() => filterDialog.showModal()} class="btn btn-secondary btn-sm gap-2">
 							<svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
 								<path
 									stroke-linecap="round"
@@ -318,323 +359,323 @@
 								/>
 							</svg>
 							Filters
+							{#if activeFilterCount}
+								<span class="badge badge-sm">{activeFilterCount}</span>
+							{/if}
 						</button>
-
-						<div class="badge badge-ghost">
-							{filteredAndSortedServers.length} of {data.servers.length} servers
-						</div>
+						<span class="badge badge-ghost">
+							{results.length} of {data.servers.length} servers
+						</span>
 					</div>
 
-					<div class="form-control">
-						<label class="label">
-							<span class="label-text">Sort by:</span>
-						</label>
-						<div class="flex items-center gap-2">
-							<select bind:value={sortBy} class="select select-bordered select-sm">
-								{#each sortOptions as option}
+					<div class="flex flex-wrap items-center gap-2">
+						<label class="select select-sm w-auto">
+							<span class="label">Sort</span>
+							<select
+								bind:value={sortBy}
+								onchange={(e) => {
+									sortOrder = sortOptions.find((o) => o.value === e.currentTarget.value)!.order;
+								}}
+							>
+								{#each sortOptions as option (option.value)}
 									<option value={option.value}>{option.label}</option>
 								{/each}
 							</select>
-							<button
-								onclick={() => (sortOrder = sortOrder === 'asc' ? 'desc' : 'asc')}
-								class="btn btn-ghost btn-sm btn-square"
-								title="Toggle sort order"
-							>
-								{#if sortOrder === 'asc'}
-									<svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-										<path
-											stroke-linecap="round"
-											stroke-linejoin="round"
-											stroke-width="2"
-											d="M3 4h13M3 8h9m-9 4h6m4 0l4-4m0 0l4 4m-4-4v12"
-										/>
-									</svg>
-								{:else}
-									<svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-										<path
-											stroke-linecap="round"
-											stroke-linejoin="round"
-											stroke-width="2"
-											d="M3 4h13M3 8h9m-9 4h9m5-4v12m0 0l-4-4m4 4l4-4"
-										/>
-									</svg>
-								{/if}
-							</button>
-						</div>
+						</label>
+						<button
+							onclick={() => (sortOrder = sortOrder === 'asc' ? 'desc' : 'asc')}
+							class="btn btn-ghost btn-sm btn-square"
+							title={sortOrder === 'asc' ? 'Ascending' : 'Descending'}
+							aria-label="Toggle sort order"
+						>
+							{#if sortOrder === 'asc'}
+								<svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+									<path
+										stroke-linecap="round"
+										stroke-linejoin="round"
+										stroke-width="2"
+										d="M3 4h13M3 8h9m-9 4h6m4 0l4-4m0 0l4 4m-4-4v12"
+									/>
+								</svg>
+							{:else}
+								<svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+									<path
+										stroke-linecap="round"
+										stroke-linejoin="round"
+										stroke-width="2"
+										d="M3 4h13M3 8h9m-9 4h9m5-4v12m0 0l-4-4m4 4l4-4"
+									/>
+								</svg>
+							{/if}
+						</button>
 					</div>
+				</div>
+
+				<div class="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-base-300 pt-4">
+					<label class="select select-sm w-auto">
+						<span class="label">Currency</span>
+						<select bind:value={currency}>
+							<option value="EUR">EUR €</option>
+							<option value="USD">USD $</option>
+						</select>
+					</label>
+					<label class="select select-sm w-auto">
+						<span class="label">Tax</span>
+						<select bind:value={country}>
+							<option value="none">No VAT (business, non-EU)</option>
+							{#each countries as c (c.code)}
+								<option value={c.code}>{c.flag} {c.name} ({c.vat}%)</option>
+							{/each}
+						</select>
+					</label>
+					<label class="label text-sm">
+						<input type="checkbox" class="toggle toggle-sm" bind:checked={ipv4} />
+						Include IPv4 address
+					</label>
 				</div>
 			</div>
 		</div>
 
-		{#if filteredAndSortedServers.length === 0}
+		{#if results.length === 0}
 			<div class="hero min-h-[400px]">
 				<div class="hero-content text-center">
 					<div class="max-w-md">
-						<div class="mx-auto mb-4 h-16 w-16 opacity-50">
-							<svg fill="none" viewBox="0 0 24 24" stroke="currentColor" class="h-full w-full">
-								<path
-									stroke-linecap="round"
-									stroke-linejoin="round"
-									stroke-width="2"
-									d="M9.172 16.172a4 4 0 015.656 0M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
-								/>
-							</svg>
-						</div>
-						<h1 class="text-2xl font-bold">No servers found</h1>
+						<h2 class="text-2xl font-bold">No servers found</h2>
 						<p class="py-6">Try adjusting your search or filter criteria.</p>
 						<button onclick={resetFilters} class="btn btn-primary">Reset all filters</button>
 					</div>
 				</div>
 			</div>
 		{:else}
-			<div class="grid gap-6 md:grid-cols-2 lg:grid-cols-3">
-				{#each filteredAndSortedServers as server (server.id)}
-					<div class="card bg-base-100 shadow-xl">
-						<div class="card-body">
-							<!-- Server Header -->
-							<div class="card-title">
-								<div>
-									<h3 class="text-lg font-bold">{server.name}</h3>
-									<p class="text-sm opacity-60">{server.datacenter_hr}</p>
-								</div>
+			<div class="grid gap-6 md:grid-cols-2 xl:grid-cols-3">
+				{#each results as { server, monthly, metric } (server.id)}
+					{@const cpu = server.benchmark}
+					<article class="card bg-base-100 shadow-xl">
+						<div class="card-body gap-4">
+							<div>
+								<h2 class="card-title text-lg">
+									{server.cpuCount > 1 ? `${server.cpuCount} × ` : ''}{server.cpu}
+								</h2>
+								<p class="text-sm opacity-60">
+									#{server.id} · {locationNames[server.location] ?? server.location} · {server.datacenter}
+								</p>
+								{#if server.specials.some((s) => s !== 'IPv4')}
+									<div class="mt-2 flex flex-wrap gap-1">
+										{#each server.specials.filter((s) => s !== 'IPv4') as special (special)}
+											<span class="badge badge-soft badge-sm">{special}</span>
+										{/each}
+									</div>
+								{/if}
 							</div>
 
-							<!-- Price -->
-							<div class="flex items-center justify-between mb-4">
+							<div class="flex items-start justify-between gap-4">
 								<div>
-									{#if selectedCountry !== 'none'}
-										<p class="text-2xl font-bold">
-											€{calculateVATPrice(server.price, selectedCountry).toFixed(2)}
+									<p class="text-2xl font-bold">{formatPrice(monthly, currency)}</p>
+									<p class="text-xs opacity-60">
+										per month, {vat ? `incl. ${vat}% VAT` : 'excl. VAT'}{ipv4 ? ', incl. IPv4' : ''}
+									</p>
+									{#if server.setup[currency] > 0}
+										<p class="text-xs opacity-60">
+											+ {formatPrice(server.setup[currency] * (1 + vat / 100), currency)} setup
 										</p>
-										<p class="text-sm opacity-60">per month (incl. VAT)</p>
-										<p class="text-xs opacity-40">€{server.price.toFixed(2)} excl. VAT</p>
-									{:else}
-										<p class="text-2xl font-bold">€{server.price}</p>
-										<p class="text-sm opacity-60">per month (excl. VAT)</p>
 									{/if}
 								</div>
 								<div class="text-right">
-									{#if selectedCountry !== 'none'}
-										<p class="text-sm">
-											€{calculateVATPrice(server.hourly_price, selectedCountry).toFixed(4)}
-										</p>
-										<p class="text-xs opacity-60">per hour (incl. VAT)</p>
-										<p class="text-xs opacity-40">€{server.hourly_price.toFixed(4)} excl.</p>
-									{:else}
-										<p class="text-sm">€{server.hourly_price}</p>
-										<p class="text-xs opacity-60">per hour (excl. VAT)</p>
-									{/if}
+									<p class="text-sm">
+										{formatPrice(hourlyPrice(server, priceOptions), currency, 4)}
+									</p>
+									<p class="text-xs opacity-60">per hour</p>
 								</div>
 							</div>
+							{#if activeSort.format && typeof metric === 'number'}
+								<p class="badge badge-outline badge-sm">{activeSort.format(metric)}</p>
+							{/if}
 
-							<!-- CPU Information -->
-							<div class="mb-4">
-								<h4 class="mb-2 font-semibold">CPU</h4>
-								<p class="text-sm font-semibold mb-2">{server.cpu}</p>
-								{#if server.cpuInfo}
-									<div class="grid grid-cols-2 gap-2 text-xs">
-										<div>
-											<span class="opacity-60">Cores:</span>
-											<span class="font-medium">{server.cpuInfo.cores}</span>
-										</div>
-										<div>
-											<span class="opacity-60">Speed:</span>
-											<span class="font-medium">{formatFrequency(server.cpuInfo.speed)}</span>
-										</div>
-										{#if server.cpuInfo.turbo !== 'NA'}
-											<div>
-												<span class="opacity-60">Turbo:</span>
-												<span class="font-medium">{formatFrequency(server.cpuInfo.turbo)}</span>
-											</div>
+							<section>
+								<h3 class="mb-1 font-semibold">CPU</h3>
+								{#if cpu}
+									<dl class="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
+										{@render spec('Cores', `${cpu.cores}C / ${cpu.threads}T`)}
+										{@render spec('CPU Mark', cpu.cpuMark.toLocaleString('en-US'))}
+										{#if cpu.baseClock}
+											{@render spec('Base', `${(cpu.baseClock / 1000).toFixed(2)} GHz`)}
 										{/if}
-										{#if server.cpuInfo.cpumark}
-											<div>
-												<span class="opacity-60">CPUMark:</span>
-												<span class="font-medium">{server.cpuInfo.cpumark}</span>
-											</div>
+										{#if cpu.singleThread}
+											{@render spec('Single thread', cpu.singleThread.toLocaleString('en-US'))}
 										{/if}
-										{#if server.cpuInfo.thread}
-											<div>
-												<span class="opacity-60">Single Thread:</span>
-												<span class="font-medium">{server.cpuInfo.thread}</span>
-											</div>
+										{#if cpu.turboClock}
+											{@render spec('Turbo', `${(cpu.turboClock / 1000).toFixed(2)} GHz`)}
 										{/if}
-										{#if server.cpuInfo.tdp !== 'NA'}
-											<div>
-												<span class="opacity-60">TDP:</span>
-												<span class="font-medium">{server.cpuInfo.tdp}W</span>
-											</div>
+										{#if cpu.tdp}
+											{@render spec('TDP', `${cpu.tdp} W`)}
 										{/if}
-										<div>
-											<span class="opacity-60">Socket:</span>
-											<span class="font-medium">{server.cpuInfo.socket}</span>
-										</div>
-										{#if server.cpuInfo.date}
-											<div>
-												<span class="opacity-60">Release:</span>
-												<span class="font-medium">{server.cpuInfo.date}</span>
-											</div>
+										{#if cpu.socket}
+											{@render spec('Socket', cpu.socket)}
 										{/if}
-									</div>
+										{#if cpu.released}
+											{@render spec('Released', cpu.released)}
+										{/if}
+									</dl>
+									<a
+										class="link link-hover mt-1 block text-xs opacity-60"
+										href={cpu.url}
+										target="_blank"
+										rel="noopener"
+									>
+										{cpu.approximate ? `Closest PassMark match: ${cpu.name}` : 'PassMark benchmark'}
+										↗
+									</a>
+								{:else}
+									<p class="text-xs opacity-60">No benchmark data for this CPU.</p>
 								{/if}
-							</div>
+							</section>
 
-							<!-- RAM -->
-							<div class="mb-4">
-								<h4 class="mb-1 font-semibold">Memory</h4>
-								<p class="text-sm">{server.ram_size} GB RAM</p>
-								{#if server.is_ecc}
-									<span class="badge badge-info badge-sm">ECC</span>
+							<section>
+								<h3 class="mb-1 font-semibold">Memory</h3>
+								<p class="text-sm">{server.ramGb} GB{server.ecc ? ' ECC' : ''}</p>
+							</section>
+
+							<section>
+								<h3 class="mb-1 font-semibold">Storage</h3>
+								{#each server.disks as disk (disk.label)}
+									<p class="text-sm">{disk.count > 1 ? `${disk.count} × ` : ''}{disk.label}</p>
+								{/each}
+								{#if server.disks.reduce((count, disk) => count + disk.count, 0) > 1}
+									<p class="text-xs opacity-60">
+										{server.storageGb >= 1000
+											? `${+(server.storageGb / 1000).toFixed(2)} TB`
+											: `${server.storageGb} GB`} total
+									</p>
 								{/if}
-							</div>
+							</section>
 
-							<!-- Storage -->
-							<div class="mb-4">
-								<h4 class="mb-1 font-semibold">Storage</h4>
-								<div class="space-y-1">
-									{#each server.hdd_hr as disk}
-										<p class="text-sm">{disk}</p>
+							{#if server.gpu}
+								<section>
+									<h3 class="mb-1 font-semibold">GPU</h3>
+									<p class="text-sm">{server.gpu}</p>
+								</section>
+							{/if}
+
+							<section>
+								<h3 class="mb-1 font-semibold">Network</h3>
+								<p class="text-sm">
+									{server.bandwidthMbit / 1000} Gbit/s, {server.traffic} traffic
+								</p>
+							</section>
+
+							<details class="text-xs">
+								<summary class="cursor-pointer opacity-60">Hardware details</summary>
+								<ul class="mt-1 space-y-0.5">
+									{#each server.details as line}
+										<li>{line}</li>
 									{/each}
-								</div>
+								</ul>
+							</details>
+
+							<div
+								class="card-actions mt-auto items-center justify-between border-t border-base-300 pt-4"
+							>
+								<span class="text-xs opacity-70">
+									{#if server.fixedPrice}
+										Fixed price
+									{:else if server.nextReduceAt > now}
+										Price drops in {formatDuration(server.nextReduceAt - now)}
+									{:else}
+										Price drop due, refresh for the new price
+									{/if}
+								</span>
+								<form
+									method="post"
+									action="https://robot.hetzner.com/order/marketConfirm"
+									target="_blank"
+								>
+									<input type="hidden" name="id" value={server.id} />
+									<input type="hidden" name="server_id" value={server.id} />
+									<input type="hidden" name="culture" value="en_GB" />
+									<input type="hidden" name="ip[1266]" value={ipv4 ? 1 : 0} />
+									<input type="hidden" name="currency" value={currency} />
+									<button class="btn btn-primary btn-sm">Order on Hetzner</button>
+								</form>
 							</div>
-
-							<!-- Network -->
-							<div class="mb-4">
-								<h4 class="mb-1 font-semibold">Network</h4>
-								<p class="text-sm">{server.bandwidth / 1000} Gbit/s</p>
-								<p class="text-xs opacity-60">{server.traffic} traffic</p>
-							</div>
-
-							<!-- Specials -->
-							{#if server.specials.length > 0}
-								<div class="mb-4">
-									<h4 class="mb-2 font-semibold">Features</h4>
-									<div class="flex flex-wrap gap-1">
-										{#each server.specials as special}
-											<span class="badge badge-outline badge-sm">{special}</span>
-										{/each}
-									</div>
-								</div>
-							{/if}
-
-							<!-- Next Price Reduction -->
-							{#if server.next_reduce_hr}
-								<div class="divider"></div>
-								<div class="alert alert-warning py-2">
-									<svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-										<path
-											stroke-linecap="round"
-											stroke-linejoin="round"
-											stroke-width="2"
-											d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"
-										/>
-									</svg>
-									<span class="text-xs">
-										Next price reduction in {Math.floor(server.next_reduce / 3600)}h {Math.floor(
-											(server.next_reduce % 3600) / 60
-										)}m
-									</span>
-								</div>
-							{/if}
 						</div>
-					</div>
+					</article>
 				{/each}
 			</div>
 		{/if}
+
+		<footer class="mt-10 text-center text-xs opacity-60">
+			Not affiliated with Hetzner Online GmbH. Prices and availability can change before you order;
+			Hetzner's checkout is authoritative. CPU benchmarks from
+			<a class="link" href="https://www.cpubenchmark.net/" target="_blank" rel="noopener"
+				>PassMark</a
+			>.
+		</footer>
 	</div>
 </div>
 
-<!-- Filter Modal -->
-<dialog id="filter_modal" class="modal">
+<dialog bind:this={filterDialog} class="modal">
 	<div class="modal-box w-11/12 max-w-2xl">
-		<h3 class="text-lg font-bold mb-4">Filter Options</h3>
+		<h2 class="mb-2 text-lg font-bold">Filters</h2>
 
-		<div class="grid gap-6 md:grid-cols-2">
-			<!-- Price Range -->
-			<div class="form-control">
-				<label class="label">
-					<span class="label-text">Price Range (€)</span>
-				</label>
+		<div class="grid gap-x-6 md:grid-cols-2">
+			{@render rangeFilter(`Monthly price (${currency}, as shown)`, 'priceMin', 'priceMax')}
+			{@render rangeFilter('RAM (GB)', 'ramMin', 'ramMax')}
+			{@render rangeFilter('CPU cores', 'coresMin', 'coresMax')}
+
+			<fieldset class="fieldset">
+				<legend class="fieldset-legend">Storage</legend>
 				<div class="flex items-center gap-2">
-					<input
-						type="number"
-						bind:value={priceRange[0]}
-						placeholder="Min"
-						class="input input-bordered w-full"
-					/>
-					<span>-</span>
-					<input
-						type="number"
-						bind:value={priceRange[1]}
-						placeholder="Max"
-						class="input input-bordered w-full"
-					/>
+					<label class="input">
+						<span class="label">Min TB</span>
+						<input
+							type="number"
+							min="0"
+							step="0.5"
+							bind:value={filters.storageMinTb}
+							placeholder="Any"
+						/>
+					</label>
+					<select class="select" bind:value={filters.drive} aria-label="Drive type">
+						<option value="any">Any drives</option>
+						<option value="nvme">With NVMe SSD</option>
+						<option value="sata">With SATA SSD</option>
+						<option value="hdd">With HDD</option>
+					</select>
 				</div>
-			</div>
+			</fieldset>
 
-			<!-- RAM Range -->
-			<div class="form-control">
-				<label class="label">
-					<span class="label-text">RAM Size (GB)</span>
-				</label>
-				<div class="flex items-center gap-2">
-					<input
-						type="number"
-						bind:value={ramRange[0]}
-						placeholder="Min"
-						class="input input-bordered w-full"
-					/>
-					<span>-</span>
-					<input
-						type="number"
-						bind:value={ramRange[1]}
-						placeholder="Max"
-						class="input input-bordered w-full"
-					/>
-				</div>
-			</div>
-
-			<!-- CPU Cores Range -->
-			<div class="form-control">
-				<label class="label">
-					<span class="label-text">CPU Cores</span>
-				</label>
-				<div class="flex items-center gap-2">
-					<input
-						type="number"
-						bind:value={coreRange[0]}
-						placeholder="Min"
-						class="input input-bordered w-full"
-					/>
-					<span>-</span>
-					<input
-						type="number"
-						bind:value={coreRange[1]}
-						placeholder="Max"
-						class="input input-bordered w-full"
-					/>
-				</div>
-			</div>
-
-			<!-- Datacenter Filter -->
-			<div class="form-control">
-				<label class="label">
-					<span class="label-text">Datacenter</span>
-				</label>
-				<select bind:value={datacenterFilter} class="select select-bordered">
-					{#each datacenterOptions as option}
-						<option value={option.value}>{option.label}</option>
+			<fieldset class="fieldset">
+				<legend class="fieldset-legend">Location</legend>
+				<select class="select w-full" bind:value={filters.location} aria-label="Location">
+					<option value="all">All locations</option>
+					{#each locationOptions as group (group.location)}
+						<optgroup label={group.label}>
+							<option value={group.location}>All of {group.label}</option>
+							{#each group.datacenters as dc (dc)}
+								<option value={dc}>{dc}</option>
+							{/each}
+						</optgroup>
 					{/each}
 				</select>
-			</div>
+			</fieldset>
+
+			<fieldset class="fieldset">
+				<legend class="fieldset-legend">Features</legend>
+				<label class="label">
+					<input type="checkbox" class="checkbox checkbox-sm" bind:checked={filters.ecc} />
+					ECC memory
+				</label>
+				<label class="label">
+					<input type="checkbox" class="checkbox checkbox-sm" bind:checked={filters.gpu} />
+					GPU
+				</label>
+			</fieldset>
 		</div>
 
 		<div class="modal-action">
 			<form method="dialog" class="flex gap-2">
-				<button type="button" onclick={resetFilters} class="btn btn-outline">
-					Reset Filters
-				</button>
-				<button class="btn btn-primary">Apply Filters</button>
+				<button type="button" onclick={resetFilters} class="btn btn-outline">Reset</button>
+				<button class="btn btn-primary">Show {results.length} servers</button>
 			</form>
 		</div>
 	</div>
